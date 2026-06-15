@@ -1,0 +1,212 @@
+from pymodbus.client import ModbusTcpClient
+
+# =====================================
+# Configuration
+# =====================================
+
+IP_ADDRESS = "192.168.5.110"
+PORT = 502
+UNIT_ID = 1
+
+client = ModbusTcpClient(IP_ADDRESS, port=PORT)
+
+
+# =====================================
+# Helper Function
+# =====================================
+
+def decode_ascii(registers):
+    text = ""
+    for reg in registers:
+        text += chr((reg >> 8) & 0xFF)
+        text += chr(reg & 0xFF)
+    return text.replace("\x00", "").strip()
+
+
+# =====================================
+# Connect
+# =====================================
+
+if client.connect():
+
+    # ====================================================
+    # Read Manufacturer ID (1003)
+    # ====================================================
+
+    result = client.read_holding_registers(
+        address=1003,
+        count=7,
+        device_id=UNIT_ID
+    )
+
+    if not result.isError():
+        manufacturer = decode_ascii(result.registers)
+    else:
+        manufacturer = "Unknown"
+
+    # ====================================================
+    # Read Input Phase (1012)
+    # ====================================================
+
+    result = client.read_holding_registers(
+        address=1012,
+        count=1,
+        device_id=UNIT_ID
+    )
+
+    if not result.isError():
+        input_phase = result.registers[0]
+    else:
+        input_phase = -1
+
+    # ====================================================
+    # Read Output Rated VA (1017-1018)
+    # ====================================================
+
+    result = client.read_holding_registers(
+        address=1017,
+        count=2,
+        device_id=UNIT_ID
+    )
+
+    if not result.isError():
+
+        high = result.registers[0]
+        low = result.registers[1]
+
+        output_rated_va = (high << 16) | low
+
+    else:
+
+        output_rated_va = 0
+
+    # ====================================================
+    # Read UPS Working Status (170-192)
+    # ====================================================
+
+    result = client.read_holding_registers(
+        address=170,
+        count=23,
+        device_id=UNIT_ID
+    )
+
+    if not result.isError():
+
+        r = result.registers
+
+        line_voltage = r[0] / 10.0
+        input_frequency = r[1] / 10.0
+        output_voltage = r[2] / 10.0
+        output_frequency = r[3] / 100.0
+        output_current = r[4] / 100.0
+        output_load = r[5] / 10.0
+
+        battery_voltage = r[8] / 10.0
+
+        temperature = r[10] / 10.0
+
+        ups_status = r[11]
+
+        battery_runtime = r[22]
+
+        # UPS Failed Bit (Bit 4)
+
+        ups_failed = (ups_status >> 4) & 1
+
+    else:
+
+        print("Unable to read UPS status.")
+        client.close()
+        exit()
+
+    # ====================================================
+    # Read UPS Mode (208)
+    # ====================================================
+
+    result = client.read_holding_registers(
+        address=208,
+        count=1,
+        device_id=UNIT_ID
+    )
+
+    if not result.isError():
+
+        raw_mode = result.registers[0]
+
+        mode_code = (raw_mode >> 8) & 0xFF
+
+        mode_lookup = {
+
+            0x42: "Battery Mode",
+            0x43: "Converter Mode",
+            0x44: "Shutdown Mode",
+            0x45: "ECO Mode",
+            0x46: "Fault Mode",
+            0x4C: "Line Mode",
+            0x50: "Power On Mode",
+            0x53: "Standby Mode",
+            0x54: "Battery Test Mode",
+            0x59: "Bypass Mode"
+
+        }
+
+        ups_mode = mode_lookup.get(
+            mode_code,
+            f"Unknown (0x{mode_code:02X})"
+        )
+
+    else:
+
+        ups_mode = "Unknown"
+
+    # ====================================================
+    # Print Everything
+    # ====================================================
+
+    print("\n==========================================")
+    print("            UPS INFORMATION")
+    print("==========================================")
+
+    print(f"Manufacturer ID      : {manufacturer}")
+
+    if input_phase == 1:
+        phase_text = "Single Phase"
+    elif input_phase == 2:
+        phase_text = "Two Phase"
+    elif input_phase == 3:
+        phase_text = "Three Phase"
+    else:
+        phase_text = "Unknown"
+
+    print(f"Input Phase          : {input_phase} ({phase_text})")
+
+    print(f"Output Rated VA      : {output_rated_va} VA")
+
+    print("------------------------------------------")
+
+    print(f"Line Voltage         : {line_voltage:.1f} V")
+    print(f"Input Frequency      : {input_frequency:.1f} Hz")
+
+    print(f"Output Voltage       : {output_voltage:.1f} V")
+    print(f"Output Frequency     : {output_frequency:.2f} Hz")
+
+    print(f"Output Current       : {output_current:.2f} A")
+    print(f"Output Load          : {output_load:.1f} %")
+
+    print(f"Battery Voltage      : {battery_voltage:.1f} V")
+    print(f"Battery Runtime      : {battery_runtime} Minutes")
+
+    print(f"UPS Temperature      : {temperature:.1f} °C")
+
+    print(f"UPS Status Raw       : 0x{ups_status:04X}")
+    print(f"UPS Failed           : {'YES' if ups_failed else 'NO'}")
+
+    print(f"UPS Mode             : {ups_mode}")
+
+    print("==========================================")
+
+    client.close()
+
+else:
+
+    print("Unable to connect to UPS.")
