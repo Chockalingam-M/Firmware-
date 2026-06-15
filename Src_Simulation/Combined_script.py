@@ -1,441 +1,531 @@
 """
-
-Stage 1 : Network Scan    — TCP port 502 check across subnet
-Stage 2 : Node Scan       — Modbus packet per slave ID (1–247)
-Stage 3 : Register Verify — Read holding registers to confirm live data
-
-Output  : modbus_discovery_results.json
+Auto Modbus Discovery
+- Detect local network
+- Ping hosts in parallel
+- Check TCP/502 in parallel
+- Scan Modbus Unit IDs 1-247
+- Save node_discovery.json
 """
-
-import socket
-import ipaddress
-import json
-import netifaces
+import ipaddress,json,subprocess,socket
+from concurrent.futures import ThreadPoolExecutor,as_completed
 from datetime import datetime
+import netifaces
+from pymodbus.client import ModbusTcpClient
 
-# ==========================================
-# CONFIGURATION
-# ==========================================
+PING_TIMEOUT=1
+SOCKET_TIMEOUT=1
+MAX_THREADS=100
+PORT=502
+NODE_MIN=1
+NODE_MAX=247
 
-MODBUS_PORT        = 502
-TCP_TIMEOUT        = 1.0        # seconds — TCP connect handshake
-MODBUS_TIMEOUT     = 1.0        # seconds — Modbus response wait
-NODE_RANGE         = range(1, 248)
-VERIFY_REGISTER    = 0          # start register for Stage 3 verify read
-VERIFY_COUNT       = 1          # number of registers to read
-OUTPUT_FILE        = "modbus_discovery_results.json"
+with open("register_requirements.json") as f:
+    requirements = json.load(f)
 
-
-# ==========================================
-# STAGE 1 : NETWORK SCAN (TCP Port 502)
-# ==========================================
 
 def get_network_info():
-    """
-    Read Pi IP address and subnet mask from active network interface.
-    Skips loopback (lo). Returns (ip, mask) or (None, None).
-    """
     for iface in netifaces.interfaces():
-        if iface == "lo":
-            continue
+        if iface=="lo": continue
         try:
-            addrs = netifaces.ifaddresses(iface)
+            addrs=netifaces.ifaddresses(iface)
             if netifaces.AF_INET in addrs:
-                info = addrs[netifaces.AF_INET][0]
-                ip   = info.get("addr")
-                mask = info.get("netmask")
-                if ip and mask:
-                    return ip, mask
+                info=addrs[netifaces.AF_INET][0]
+                return info["addr"],info["netmask"]
         except Exception:
             pass
-    return None, None
+    return None,None
 
-
-def check_port_502(ip):
-    """
-    Attempt TCP 3-way handshake on port 502.
-
-    Why this works better than ping:
-      - Ping uses ICMP — many industrial devices block ICMP by default.
-      - Port 502 is the IANA-assigned Modbus TCP port.
-        If port 502 responds, the device is a Modbus TCP device — guaranteed.
-      - We don't send any Modbus data yet. The handshake alone confirms
-        the device is alive and Modbus service is running.
-
-    Returns True if port 502 is open, False otherwise.
-    """
+def ping_host(ip):
     try:
+        r=subprocess.run(["ping","-c","1","-W",str(PING_TIMEOUT),str(ip)],
+                         stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        return ip if r.returncode==0 else None
+    except:
+        return None
+
+def discover_hosts(network):
+    hosts=[str(h) for h in network.hosts()]
+    active=[]
+    with ThreadPoolExecutor(max_workers=MAX_THREADS) as ex:
+        futs=[ex.submit(ping_host,h) for h in hosts]
+        for f in as_completed(futs):
+            r=f.result()
+            if r: active.append(r)
+    return sorted(active,key=lambda x:tuple(map(int,x.split("."))))
+
+def check_port(ip):
+    s=socket.socket()
+    s.settimeout(SOCKET_TIMEOUT)
+    try:
+        if s.connect_ex((ip,PORT))==0:
+            return ip
+    finally:
+        s.close()
+    return None
+
+def discover_modbus(active):
+    out=[]
+    with ThreadPoolExecutor(max_workers=MAX_THREADS) as ex:
+        futs=[ex.submit(check_port,ip) for ip in active]
+        for f in as_completed(futs):
+            r=f.result()
+            if r: out.append(r)
+    return sorted(out,key=lambda x:tuple(map(int,x.split("."))))
+
+def scan_nodes(ip):
+    nodes = []
+
+    sock = None
+
+    try:
+        # Create ONE connection only
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(TCP_TIMEOUT)
-        result = sock.connect_ex((str(ip), MODBUS_PORT))
-        sock.close()
-        return result == 0
-    except Exception:
-        return False
+        sock.settimeout(SOCKET_TIMEOUT)
+        sock.connect((ip, PORT))
 
+        transaction_id = 1
 
-def stage1_network_scan(pi_ip, subnet_mask):
-    """
-    Scan every host in the Pi's subnet for open port 502.
-    Skips the Pi's own IP.
-    Returns list of dicts: [{"ip": "...", "port": 502}, ...]
-    """
-    network = ipaddress.IPv4Network(f"{pi_ip}/{subnet_mask}", strict=False)
+        for unit in range(NODE_MIN, NODE_MAX + 1):
 
-    print(f"\n{'='*50}")
-    print(f"  STAGE 1 : NETWORK SCAN")
-    print(f"{'='*50}")
-    print(f"  Subnet  : {network}")
-    print(f"  Method  : TCP port 502 handshake (no ping)")
-    print(f"  Timeout : {TCP_TIMEOUT}s per host")
-    print(f"{'-'*50}")
-
-    candidates = []
-
-    for host in network.hosts():
-        ip = str(host)
-        if ip == pi_ip:
-            continue
-
-        print(f"  Probing {ip:>16}:502 ...", end=" ", flush=True)
-
-        if check_port_502(ip):
-            print("OPEN  ✓")
-            candidates.append({"ip": ip, "port": MODBUS_PORT})
-        else:
-            print("closed")
-
-    print(f"{'-'*50}")
-    print(f"  Found {len(candidates)} device(s) with port 502 open")
-
-    return candidates
-
-
-# ==========================================
-# STAGE 2 : NODE SCAN (Slave ID Discovery)
-# ==========================================
-
-def build_modbus_packet(transaction_id, slave_id):
-    """
-    Build a Modbus TCP ADU (Application Data Unit) for FC03.
-
-    Modbus TCP Frame Layout (10 bytes total):
-    ┌─────────────────┬──────────────────────────────────────────┐
-    │ MBAP Header (6B)│ PDU (4B)                                 │
-    ├────────┬────────┼────────┬─────────┬──────────┬───────────┤
-    │Trans ID│Proto ID│ Length │ Unit ID │ Func Code│ Addr+Count│
-    │  2B    │  2B    │  2B    │   1B    │    1B    │    4B     │
-    └────────┴────────┴────────┴─────────┴──────────┴───────────┘
-
-    - Transaction ID : echoed back in response for matching
-    - Protocol ID    : always 0x0000 for Modbus TCP
-    - Length         : bytes that follow (Unit ID + PDU = 6)
-    - Unit ID        : slave / node ID being queried
-    - Function 0x03  : Read Holding Registers
-    - Address 0x0000 : start at register 0
-    - Count 0x0001   : read 1 register
-    """
-    return bytes([
-        (transaction_id >> 8) & 0xFF,
-        transaction_id & 0xFF,
-        0x00, 0x00,
-        0x00, 0x06,
-        slave_id,
-        0x03,
-        0x00, 0x00,
-        0x00, 0x01
-    ])
-
-
-def is_valid_modbus_response(response, transaction_id, slave_id):
-    """
-    Validate Modbus TCP response bytes.
-
-    Returns (is_valid: bool, note: str)
-
-    Exception response (0x83) still means the NODE EXISTS —
-    just that this register address is restricted.
-    """
-    if len(response) < 9:
-        return False, "response too short"
-
-    resp_tid = (response[0] << 8) | response[1]
-    if resp_tid != transaction_id:
-        return False, f"transaction ID mismatch"
-
-    if response[2] != 0x00 or response[3] != 0x00:
-        return False, "invalid protocol ID"
-
-    if response[6] != slave_id:
-        return False, "unit ID mismatch"
-
-    func_code = response[7]
-
-    if func_code == 0x03:
-        return True, "success"
-
-    if func_code == 0x83:
-        exc = response[8] if len(response) > 8 else 0
-        exc_meanings = {
-            1: "illegal function",
-            2: "illegal data address",
-            3: "illegal data value",
-            4: "device failure"
-        }
-        return True, f"exception {exc} ({exc_meanings.get(exc, 'unknown')}) — node alive"
-
-    return False, f"unexpected function code 0x{func_code:02X}"
-
-
-def stage2_node_scan(candidates):
-    """
-    For each candidate IP:port from Stage 1, send Modbus FC03 packets
-    for every slave ID from 1 to 247. Collect all responding node IDs.
-    Returns updated list with 'active_nodes' added to each device.
-    """
-    print(f"\n{'='*50}")
-    print(f"  STAGE 2 : NODE SCAN")
-    print(f"{'='*50}")
-    print(f"  Node range : 1 to 247")
-    print(f"  Timeout    : {MODBUS_TIMEOUT}s per node")
-
-    results = []
-
-    for device in candidates:
-        ip   = device["ip"]
-        port = device["port"]
-
-        print(f"\n  Scanning {ip}:{port}")
-        print(f"  {'-'*44}")
-
-        active_nodes = []
-
-        for node in NODE_RANGE:
             try:
-                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                sock.settimeout(MODBUS_TIMEOUT)
-                sock.connect((ip, port))
+                # Build MBAP header
+                packet = (
+                    transaction_id.to_bytes(2, "big") +   # Transaction ID
+                    b"\x00\x00" +                         # Protocol ID
+                    b"\x00\x06" +                         # Length
+                    bytes([unit]) +                       # Unit ID
+                    b"\x03" +                             # Function Code
+                    b"\x00\x00" +                         # Start Address
+                    b"\x00\x01"                           # Quantity
+                )
 
-                tid    = node
-                packet = build_modbus_packet(tid, node)
                 sock.sendall(packet)
 
                 response = sock.recv(1024)
-                sock.close()
 
-                valid, note = is_valid_modbus_response(response, tid, node)
+                if len(response) >= 7:
 
-                if valid:
-                    print(f"    Node {node:>3} : FOUND  [{note}]")
-                    active_nodes.append(node)
+                    returned_unit = response[6]
+
+                    if returned_unit == unit:
+                        print(f"{ip} -> Node {unit}")
+                        nodes.append(unit)
+
+                transaction_id += 1
 
             except socket.timeout:
-                pass
-            except ConnectionRefusedError:
-                print(f"    {ip}:{port} connection refused — stopping")
-                break
+                continue
+
             except Exception:
-                pass
-
-        print(f"\n  → {len(active_nodes)} node(s) found: {active_nodes}")
-
-        results.append({
-            "ip"           : ip,
-            "port"         : port,
-            "active_nodes" : active_nodes,
-            "total_nodes"  : len(active_nodes)
-        })
-
-    return results
-
-
-# ==========================================
-# STAGE 3 : REGISTER VERIFY (Live Data Confirm)
-# ==========================================
-
-def read_register(ip, port, slave_id, register, count):
-    """
-    Send FC03 Read Holding Registers request.
-    Returns register values as list of ints, or None on failure.
-    """
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(MODBUS_TIMEOUT)
-        sock.connect((ip, port))
-
-        tid = 0xAB
-        packet = bytes([
-            (tid >> 8) & 0xFF,
-            tid & 0xFF,
-            0x00, 0x00,
-            0x00, 0x06,
-            slave_id,
-            0x03,
-            (register >> 8) & 0xFF,
-            register & 0xFF,
-            (count >> 8) & 0xFF,
-            count & 0xFF
-        ])
-
-        sock.sendall(packet)
-        response = sock.recv(1024)
-        sock.close()
-
-        if len(response) < 9:
-            return None
-
-        if response[7] != 0x03:
-            return None
-
-        byte_count = response[8]
-        data_bytes = response[9: 9 + byte_count]
-
-        values = []
-        for i in range(0, len(data_bytes) - 1, 2):
-            value = (data_bytes[i] << 8) | data_bytes[i + 1]
-            values.append(value)
-
-        return values
+                continue
 
     except Exception:
-        return None
+        pass
 
+    finally:
+        if sock:
+            sock.close()
 
-def stage3_register_verify(node_results):
-    """
-    For each confirmed node from Stage 2, attempt a register read.
-    Marks each node as 'verified' if real data is returned.
-    Returns final results with register verification added.
-    """
-    print(f"\n{'='*50}")
-    print(f"  STAGE 3 : REGISTER VERIFY")
-    print(f"{'='*50}")
-    print(f"  Register : {VERIFY_REGISTER} (holding register 0)")
-    print(f"  Count    : {VERIFY_COUNT} register(s)")
-
-    final_results = []
-
-    for device in node_results:
-        ip       = device["ip"]
-        port     = device["port"]
-        nodes    = device["active_nodes"]
-        verified = []
-
-        print(f"\n  Verifying {ip}:{port}")
-        print(f"  {'-'*44}")
-
-        for node in nodes:
-            values = read_register(ip, port, node, VERIFY_REGISTER, VERIFY_COUNT)
-
-            if values is not None:
-                print(f"    Node {node:>3} : VERIFIED  reg[{VERIFY_REGISTER}] = {values}")
-                verified.append({
-                    "slave_id"        : node,
-                    "verified"        : True,
-                    "register_sample" : {
-                        "address" : VERIFY_REGISTER,
-                        "values"  : values
-                    }
-                })
-            else:
-                print(f"    Node {node:>3} : node alive, register not readable")
-                verified.append({
-                    "slave_id"        : node,
-                    "verified"        : False,
-                    "register_sample" : None
-                })
-
-        final_results.append({
-            "ip"    : ip,
-            "port"  : port,
-            "nodes" : verified
-        })
-
-    return final_results
-
-
-# ==========================================
-# SAVE RESULTS
-# ==========================================
-
-def save_results(pi_ip, subnet_mask, final_results):
-    total_devices  = len(final_results)
-    total_nodes    = sum(len(d["nodes"]) for d in final_results)
-    verified_nodes = sum(
-        sum(1 for n in d["nodes"] if n["verified"])
-        for d in final_results
-    )
-
-    output = {
-        "scan_time"      : datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "pi_ip"          : pi_ip,
-        "subnet_scanned" : str(
-            ipaddress.IPv4Network(f"{pi_ip}/{subnet_mask}", strict=False)
-        ),
-        "summary" : {
-            "total_gateways" : total_devices,
-            "total_nodes"    : total_nodes,
-            "verified_nodes" : verified_nodes,
-        },
-        "devices" : final_results
+    return {
+        "ip": ip,
+        "port": PORT,
+        "active_nodes": nodes
     }
 
-    with open(OUTPUT_FILE, "w") as f:
-        json.dump(output, f, indent=4)
+# ==========================================
+# ASCII Decoder
+# ==========================================
 
-    return output["summary"]
+def decode_ascii(registers):
+    text = ""
+    for reg in registers:
+        text += chr((reg >> 8) & 0xFF)
+        text += chr(reg & 0xFF)
+
+    return text.replace("\x00", "").strip()
 
 
 # ==========================================
-# MAIN
+# Generic register value decoder
 # ==========================================
+
+def decode_value(type_name, registers):
+
+    if type_name == "ascii":
+        return decode_ascii(registers)
+
+    elif type_name == "uint16":
+        return registers[0]
+
+    elif type_name == "uint32":
+        return (registers[0] << 16) | registers[1]
+
+    elif type_name == "block":
+        return registers
+
+    elif type_name == "mode":
+        raw = registers[0]
+        return (raw >> 8) & 0xFF
+
+    return registers
+
+
+# ==========================================
+# UPS Detection
+# Function Code 03
+# ==========================================
+
+def detect_ups(client, node):
+
+    try:
+
+        result = client.read_holding_registers(
+            address=1003,
+            count=7,
+            device_id=node
+        )
+
+        if result.isError():
+            return False, None
+
+        manufacturer = decode_ascii(result.registers)
+
+        if manufacturer != "":
+            return True, manufacturer
+
+        return False, None
+
+    except:
+        return False, None
+
+
+# ==========================================
+# Energy Meter Detection
+# Function Code 04
+# ==========================================
+
+def detect_energy_meter(client, node):
+
+    try:
+
+        result = client.read_input_registers(
+            address=0,
+            count=2,
+            device_id=node
+        )
+
+        if result.isError():
+            return False
+
+        return True
+
+    except:
+        return False
+
+
+# ==========================================
+# Read full UPS register set from
+# register_requirements.json
+# ==========================================
+
+def read_ups_registers(client, node):
+
+    device_cfg = requirements["UPS"]
+
+    data = {}
+
+    for reg in device_cfg["registers"]:
+
+        if device_cfg["function_code"] == 3:
+
+            result = client.read_holding_registers(
+                address=reg["address"],
+                count=reg["count"],
+                device_id=node
+            )
+
+        else:
+
+            result = client.read_input_registers(
+                address=reg["address"],
+                count=reg["count"],
+                device_id=node
+            )
+
+        if result.isError():
+            data[reg["name"]] = None
+            continue
+
+        data[reg["name"]] = decode_value(reg["type"], result.registers)
+
+    return data
+
+
+# ==========================================
+# Build UPS Report
+# (uses only the names defined in
+#  register_requirements.json -> UPS,
+#  no addresses/counts hardcoded here)
+# ==========================================
+
+def build_ups_report(data):
+
+    manufacturer = data.get("Manufacturer ID")
+    if not manufacturer:
+        manufacturer = "Unknown"
+
+    # ---------- Input Phase ----------
+
+    input_phase = data.get("Input Phase")
+
+    if input_phase is None:
+        input_phase = -1
+
+    if input_phase == 1:
+        phase_text = "Single Phase"
+    elif input_phase == 2:
+        phase_text = "Two Phase"
+    elif input_phase == 3:
+        phase_text = "Three Phase"
+    else:
+        phase_text = "Unknown"
+
+    # ---------- Output Rated VA ----------
+
+    output_rated_va = data.get("Output Rated VA")
+
+    if output_rated_va is None:
+        output_rated_va = 0
+
+    report = {
+        "manufacturer": manufacturer,
+        "input_phase": input_phase,
+        "phase_text": phase_text,
+        "output_rated_va": output_rated_va
+    }
+
+    # ---------- UPS Working Status ----------
+
+    r = data.get("UPS Working Status")
+
+    if r is None:
+
+        report["status_available"] = False
+
+    else:
+
+        report["status_available"] = True
+
+        line_voltage = r[0] / 10.0
+        input_frequency = r[1] / 10.0
+        output_voltage = r[2] / 10.0
+        output_frequency = r[3] / 100.0
+        output_current = r[4] / 100.0
+        output_load = r[5] / 10.0
+
+        battery_voltage = r[8] / 10.0
+
+        temperature = r[10] / 10.0
+
+        ups_status = r[11]
+        battery_runtime = r[22]
+
+        # UPS Failed Bit (Bit 4)
+        ups_failed = (ups_status >> 4) & 1
+
+        report["line_voltage"] = line_voltage
+        report["input_frequency"] = input_frequency
+        report["output_voltage"] = output_voltage
+        report["output_frequency"] = output_frequency
+        report["output_current"] = output_current
+        report["output_load"] = output_load
+        report["battery_voltage"] = battery_voltage
+        report["temperature"] = temperature
+        report["ups_status"] = ups_status
+        report["battery_runtime"] = battery_runtime
+        report["ups_failed"] = bool(ups_failed)
+
+    # ---------- UPS Mode ----------
+
+    mode_code = data.get("UPS Mode")
+
+    mode_lookup = {
+        0x42: "Battery Mode",
+        0x43: "Converter Mode",
+        0x44: "Shutdown Mode",
+        0x45: "ECO Mode",
+        0x46: "Fault Mode",
+        0x4C: "Line Mode",
+        0x50: "Power On Mode",
+        0x53: "Standby Mode",
+        0x54: "Battery Test Mode",
+        0x59: "Bypass Mode"
+    }
+
+    if mode_code is None:
+        ups_mode = "Unknown"
+    else:
+        ups_mode = mode_lookup.get(mode_code, f"Unknown (0x{mode_code:02X})")
+
+    report["ups_mode"] = ups_mode
+
+    return report
+
+
+# ==========================================
+# Print UPS Report (optional helper)
+# ==========================================
+
+def print_ups_report(ip, node, report):
+
+    print("\n==========================================")
+    print(f"   UPS INFORMATION - {ip} (Node {node})")
+    print("==========================================")
+
+    print(f"Manufacturer ID      : {report['manufacturer']}")
+    print(f"Input Phase          : {report['input_phase']} ({report['phase_text']})")
+    print(f"Output Rated VA      : {report['output_rated_va']} VA")
+
+    print("------------------------------------------")
+
+    if report["status_available"]:
+
+        print(f"Line Voltage         : {report['line_voltage']:.1f} V")
+        print(f"Input Frequency      : {report['input_frequency']:.1f} Hz")
+
+        print(f"Output Voltage       : {report['output_voltage']:.1f} V")
+        print(f"Output Frequency     : {report['output_frequency']:.2f} Hz")
+
+        print(f"Output Current       : {report['output_current']:.2f} A")
+        print(f"Output Load          : {report['output_load']:.1f} %")
+
+        print(f"Battery Voltage      : {report['battery_voltage']:.1f} V")
+        print(f"Battery Runtime      : {report['battery_runtime']} Minutes")
+
+        print(f"UPS Temperature      : {report['temperature']:.1f} \u00b0C")
+
+        print(f"UPS Status Raw       : 0x{report['ups_status']:04X}")
+        print(f"UPS Failed           : {'YES' if report['ups_failed'] else 'NO'}")
+
+    else:
+
+        print("Unable to read UPS status.")
+
+    print(f"UPS Mode             : {report['ups_mode']}")
+
+
+# ==========================================
+# Identify all nodes inside one IP
+# ==========================================
+
+def identify_devices(device):
+
+    ip = device["ip"]
+    port = device["port"]
+
+    client = ModbusTcpClient(ip, port=port)
+
+    if not client.connect():
+        return device
+
+    identified_nodes = []
+
+    for node in device["active_nodes"]:
+
+        info = {
+            "node_id": node,
+            "device_type": "UNKNOWN",
+            "manufacturer": None,
+            "registers": None
+        }
+
+        # ---------- UPS ----------
+
+        is_ups, manufacturer = detect_ups(client, node)
+
+        if is_ups:
+
+            info["device_type"] = "UPS"
+            info["manufacturer"] = manufacturer
+            info["registers"] = read_ups_registers(client, node)
+            info["ups_report"] = build_ups_report(info["registers"])
+
+        # ---------- Energy Meter ----------
+
+        elif detect_energy_meter(client, node):
+
+            info["device_type"] = "Energy Meter"
+            info["manufacturer"] = "Masibus"
+
+        identified_nodes.append(info)
+
+    client.close()
+
+    return {
+        "ip": ip,
+        "port": port,
+        "devices": identified_nodes
+    }
+
 
 def main():
-    print("\n" + "=" * 50)
-    print("  MODBUS TCP DISCOVERY — 3-STAGE PIPELINE")
-    print("=" * 50)
-    print("  Stage 1 : Network scan  (TCP port 502)")
-    print("  Stage 2 : Node scan     (Slave IDs 1–247)")
-    print("  Stage 3 : Register read (Live data verify)")
-    print("=" * 50)
 
-    pi_ip, subnet_mask = get_network_info()
-    if not pi_ip:
-        print("\n  ERROR: No active network interface found.")
+    ip, mask = get_network_info()
+
+    if not ip:
+        print("No network")
         return
 
-    print(f"\n  Pi IP       : {pi_ip}")
-    print(f"  Subnet Mask : {subnet_mask}")
+    net = ipaddress.IPv4Network(f"{ip}/{mask}", strict=False)
 
-    # Stage 1
-    candidates = stage1_network_scan(pi_ip, subnet_mask)
-    if not candidates:
-        print("\n  No Modbus devices found on network. Exiting.")
-        return
+    print("Scanning", net)
 
-    # Stage 2
-    node_results = stage2_node_scan(candidates)
-    total_nodes  = sum(d["total_nodes"] for d in node_results)
-    if total_nodes == 0:
-        print("\n  No active Modbus nodes found. Exiting.")
-        return
+    # Step 1 - Find active IPs
+    active = discover_hosts(net)
+    print("Active IPs:", len(active))
 
-    # Stage 3
-    final_results = stage3_register_verify(node_results)
+    # Step 2 - Find Modbus devices
+    modbus = discover_modbus(active)
+    print("Modbus IPs:", len(modbus))
 
-    # Save
-    summary = save_results(pi_ip, subnet_mask, final_results)
+    # Step 3 - Scan node IDs
+    raw_devices = []
 
-    print(f"\n{'='*50}")
-    print(f"  DISCOVERY COMPLETE")
-    print(f"{'='*50}")
-    print(f"  Gateways found   : {summary['total_gateways']}")
-    print(f"  Nodes found      : {summary['total_nodes']}")
-    print(f"  Nodes verified   : {summary['verified_nodes']}")
-    print(f"  Results saved to : {OUTPUT_FILE}")
-    print(f"{'='*50}\n")
+    with ThreadPoolExecutor(
+        max_workers=min(MAX_THREADS, len(modbus) or 1)
+    ) as ex:
+
+        futures = [ex.submit(scan_nodes, ip) for ip in modbus]
+
+        for f in as_completed(futures):
+            raw_devices.append(f.result())
+
+    # Step 4 - Identify devices
+    devices = []
+
+    with ThreadPoolExecutor(
+        max_workers=min(MAX_THREADS, len(raw_devices) or 1)
+    ) as ex:
+
+        futures = [ex.submit(identify_devices, d) for d in raw_devices]
+
+        for f in as_completed(futures):
+            devices.append(f.result())
+
+    # Step 5 - Save JSON
+    result = {
+        "scan_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "network": str(net),
+        "total_active_ips": len(active),
+        "total_modbus_devices": len(modbus),
+        "devices": devices
+    }
+
+    with open("node_discovery.json", "w") as fp:
+        json.dump(result, fp, indent=4)
+
+    print(json.dumps(result, indent=4))
 
 
 if __name__ == "__main__":
     main()
-
