@@ -444,11 +444,12 @@ def identify_devices(device):
         is_ups, manufacturer = detect_ups(client, node)
 
         if is_ups:
+            raw_registers = read_ups_registers(client, node)
 
             info["device_type"] = "UPS"
             info["manufacturer"] = manufacturer
             info["registers"] = None
-            info["ups_report"] = build_ups_report(info["registers"])
+            info["ups_report"] = build_ups_report(raw_registers)
 
         # ---------- Energy Meter ----------
 
