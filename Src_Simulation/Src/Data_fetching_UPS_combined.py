@@ -447,7 +447,7 @@ def identify_devices(device):
 
             info["device_type"] = "UPS"
             info["manufacturer"] = manufacturer
-            info["registers"] = read_ups_registers(client, node)
+            info["registers"] = None
             info["ups_report"] = build_ups_report(info["registers"])
 
         # ---------- Energy Meter ----------
