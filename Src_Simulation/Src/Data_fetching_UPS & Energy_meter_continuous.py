@@ -285,13 +285,13 @@ def build_energy_meter_report(data):
         power_source = f"Unknown ({source})"
 
     report = {
-        "frequency": frequency,
+        "frequency": f"{frequency} Hz",
         "power_factor": power_factor,
-        "voltage_l1": voltage_l1,
-        "current_l1": current_l1,
-        "active_power": active_power,
-        "eb_energy": eb_energy,
-        "dg_energy": dg_energy,
+        "voltage_l1": f"{voltage_l1} V",
+        "current_l1": f"{current_l1} A",
+        "active_power": f"{active_power} W",
+        "eb_energy": f"{eb_energy} kWh",
+        "dg_energy": f"{dg_energy} kWh",
         "power_source": power_source,
         "power_interrupts": power_interrupts
     }
@@ -350,16 +350,16 @@ def build_ups_report(data):
 
         ups_failed = (ups_status >> 4) & 1
 
-        report["line_voltage"] = line_voltage
-        report["input_frequency"] = input_frequency
-        report["output_voltage"] = output_voltage
-        report["output_frequency"] = output_frequency
-        report["output_current"] = output_current
-        report["output_load"] = output_load
-        report["battery_voltage"] = battery_voltage
+        report["line_voltage"] = f"{line_voltage} V"
+        report["input_frequency"] = f"{input_frequency} Hz"
+        report["output_voltage"] = f"{output_voltage } V"
+        report["output_frequency"] = f"{output_frequency }Hz"
+        report["output_current"] = f"{output_current}A"
+        report["output_load"] = f"{output_load}%"
+        report["battery_voltage"] = f"{battery_voltage }V"
         report["temperature"] = temperature
         report["ups_status"] = ups_status
-        report["battery_runtime"] = battery_runtime
+        report["battery_runtime"] = f"{battery_runtime}min"
         report["ups_failed"] = bool(ups_failed)
 
     mode_code = data.get("UPS Mode")
