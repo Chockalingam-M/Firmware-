@@ -5,7 +5,7 @@
 #                            sudo systemctl start modbus-monitor.service
 
 # For verification cmd : sudo systemctl status modbus-monitor.service
-
+# To stop the auto start up use : sudo systemctl stop modbus-monitor.service
 
 [Unit]
 Description=Modbus Continuous Monitor (auto-start, console UI on tty1)
