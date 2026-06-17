@@ -4,6 +4,9 @@
 #                            sudo systemctl enable modbus-monitor.service
 #                            sudo systemctl start modbus-monitor.service
 
+# For verification cmd : sudo systemctl status modbus-monitor.service
+
+
 [Unit]
 Description=Modbus Continuous Monitor (auto-start, console UI on tty1)
 After=network-online.target
