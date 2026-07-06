@@ -104,5 +104,59 @@
                 "type": "uint16"
             }
         ]
+    },
+    "Energy Meter - Multispan": {
+        "function_code": 3,
+        "blocks": [
+            {
+                "block_name": "Measurement Block",
+                "address": 0,
+                "count": 100
+            }
+        ],
+        "fields": [
+            {
+                "name": "Total kWh",
+                "block": "Measurement Block",
+                "index": 0,
+                "type": "float32"
+            },
+            {
+                "name": "Total kVAh",
+                "block": "Measurement Block",
+                "index": 4,
+                "type": "float32"
+            },
+            {
+                "name": "Voltage L1-N",
+                "block": "Measurement Block",
+                "index": 12,
+                "type": "float32"
+            },
+            {
+                "name": "Current L1",
+                "block": "Measurement Block",
+                "index": 36,
+                "type": "float32"
+            },
+            {
+                "name": "Total Active Power",
+                "block": "Measurement Block",
+                "index": 58,
+                "type": "float32"
+            },
+            {
+                "name": "Power Factor",
+                "block": "Measurement Block",
+                "index": 96,
+                "type": "float32"
+            },
+            {
+                "name": "Frequency",
+                "block": "Measurement Block",
+                "index": 98,
+                "type": "float32"
+            }
+        ]
     }
 }
