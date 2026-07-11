@@ -158,5 +158,59 @@
                 "type": "float32"
             }
         ]
+    },
+    "Energy Meter - Elmeasure": {
+        "function_code": 3,
+        "blocks": [
+            {
+                "block_name": "Measurement Block",
+                "address": 100,
+                "count": 70
+            }
+        ],
+        "fields": [
+            {
+                "name": "Watts Total",
+                "block": "Measurement Block",
+                "index": 0,
+                "type": "float32"
+            },
+            {
+                "name": "PF Average",
+                "block": "Measurement Block",
+                "index": 16,
+                "type": "float32"
+            },
+            {
+                "name": "VLN Average",
+                "block": "Measurement Block",
+                "index": 40,
+                "type": "float32"
+            },
+            {
+                "name": "V R Phase",
+                "block": "Measurement Block",
+                "index": 42,
+                "type": "float32"
+            },
+            {
+                "name": "Current Total",
+                "block": "Measurement Block",
+                "index": 48,
+                "type": "float32"
+            },
+            {
+                "name": "Frequency",
+                "block": "Measurement Block",
+                "index": 56,
+                "type": "float32"
+            },
+            {
+                "name": "Wh Delivered",
+                "block": "Measurement Block",
+                "index": 66,
+                "type": "float32"
+            }
+        ]
     }
 }
